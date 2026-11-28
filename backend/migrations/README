@@ -1,0 +1,5 @@
+Alembic migration environment. Generate a revision with:
+  alembic -c backend/alembic.ini revision --autogenerate -m "initial schema"
+Apply with:
+  alembic -c backend/alembic.ini upgrade head
+The demo app currently calls SQLAlchemy create_all at startup for convenience; remove that call when switching to migration-only schema management.

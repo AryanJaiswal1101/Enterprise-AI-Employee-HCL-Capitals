@@ -1,0 +1,29 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.db
+
+# Node.js
+node_modules/
+dist/
+build/
+
+# Uploads and private employee data
+uploads/
+data/*
+
+# Confidential handbook documents
+handbook/
+
+# Mac system files
+.DS_Store
+
+# Logs
+*.log
