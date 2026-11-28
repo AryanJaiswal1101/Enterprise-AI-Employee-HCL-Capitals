@@ -26,4 +26,4 @@ handbook/
 .DS_Store
 
 # Logs
-*.log
+*.log*.tsbuildinfo
