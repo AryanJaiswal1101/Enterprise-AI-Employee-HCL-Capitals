@@ -1,4 +1,3 @@
-
 import os
 import csv
 import shutil
@@ -12,15 +11,12 @@ from pathlib import Path
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
-
 from pydantic import BaseModel, EmailStr
-
 from sqlalchemy import (
     create_engine, Column, Integer, String, Boolean,
     DateTime, Text, ForeignKey, func
 )
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
-
 from passlib.context import CryptContext
 from jose import jwt
 from pypdf import PdfReader
@@ -45,9 +41,11 @@ if DATABASE_URL.startswith("postgres://"):
         "postgres://", "postgresql://", 1
     )
 
-connect_args = {}
-if DATABASE_URL.startswith("sqlite"):
-    connect_args = {"check_same_thread": False}
+connect_args = (
+    {"check_same_thread": False}
+    if DATABASE_URL.startswith("sqlite")
+    else {}
+)
 
 engine = create_engine(
     DATABASE_URL,
@@ -67,7 +65,6 @@ SECRET_KEY = os.getenv(
     "SECRET_KEY",
     "temporary-development-secret-change-this"
 )
-
 ALGORITHM = "HS256"
 
 ADMIN_EMAIL = os.getenv(
@@ -75,43 +72,29 @@ ADMIN_EMAIL = os.getenv(
     "admin@hclcapital.local"
 ).strip().lower()
 
-ADMIN_PASSWORD = os.getenv(
-    "ADMIN_PASSWORD",
-    "Admin@123"
-)
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "Admin@123")
 
-# AI configuration
-LLM_PROVIDER = os.getenv(
-    "LLM_PROVIDER", "openai"
-).strip().lower()
+# Gemini is the default provider. Configure these in Render.
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
 
-OPENAI_API_KEY = os.getenv(
-    "OPENAI_API_KEY", ""
-).strip()
-
-OPENAI_MODEL = os.getenv(
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv(
     "LLM_MODEL",
-    os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+    "gemini-3.5-flash-lite"
 ).strip()
 
+# Optional legacy OpenAI provider
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+
+# Optional local Ollama provider
 OLLAMA_URL = os.getenv(
-    "OLLAMA_URL",
-    "http://localhost:11434"
+    "OLLAMA_URL", "http://localhost:11434"
 ).strip()
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:3b").strip()
 
-OLLAMA_MODEL = os.getenv(
-    "OLLAMA_MODEL",
-    "llama3.2:3b"
-).strip()
-
-pwd = CryptContext(
-    schemes=["bcrypt"],
-    deprecated="auto"
-)
-
-oauth = OAuth2PasswordBearer(
-    tokenUrl="/api/auth/login"
-)
+pwd = CryptContext(schemes=["bcrypt"], deprecated="auto")
+oauth = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 
 
 # ==================================================
@@ -171,14 +154,13 @@ Base.metadata.create_all(bind=engine)
 
 app = FastAPI(
     title="Enterprise AI Employee Handbook API",
-    version="2.2.0"
+    version="2.3.0"
 )
 
 allowed_origins = [
     origin.strip()
     for origin in os.getenv(
-        "CORS_ORIGINS",
-        "http://localhost:5173"
+        "CORS_ORIGINS", "http://localhost:5173"
     ).split(",")
     if origin.strip()
 ]
@@ -225,12 +207,7 @@ def token_for(user):
         "exp": datetime.datetime.utcnow()
         + datetime.timedelta(hours=12)
     }
-
-    return jwt.encode(
-        payload,
-        SECRET_KEY,
-        algorithm=ALGORITHM
-    )
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
 def current_user(
@@ -239,9 +216,7 @@ def current_user(
 ):
     try:
         payload = jwt.decode(
-            token,
-            SECRET_KEY,
-            algorithms=[ALGORITHM]
+            token, SECRET_KEY, algorithms=[ALGORITHM]
         )
         user_id = int(payload["sub"])
     except Exception:
@@ -251,13 +226,11 @@ def current_user(
         )
 
     user = session.get(User, user_id)
-
     if not user or not user.is_active:
         raise HTTPException(
             status_code=401,
             detail="User not found or inactive"
         )
-
     return user
 
 
@@ -269,7 +242,6 @@ def roles(*allowed_roles):
                 detail="You do not have permission"
             )
         return user
-
     return check
 
 
@@ -305,7 +277,6 @@ class ChatIn(BaseModel):
 @app.on_event("startup")
 def startup():
     session = SessionLocal()
-
     try:
         admin = session.query(User).filter(
             func.lower(User.email) == ADMIN_EMAIL
@@ -331,16 +302,16 @@ def startup():
 
         session.commit()
 
-        # Import employees without creating duplicates
+        # Import employees without creating duplicates.
         csv_path = BASE / "data" / "employees.csv"
-
         if csv_path.exists():
             with csv_path.open(
-                newline="",
-                encoding="utf-8-sig"
+                newline="", encoding="utf-8-sig"
             ) as file:
                 for row in csv.DictReader(file):
-                    name = row.get("name") or row.get("Name") or "Employee"
+                    name = (
+                        row.get("name") or row.get("Name") or "Employee"
+                    )
                     email = (
                         row.get("email") or row.get("Email") or ""
                     ).strip().lower()
@@ -361,16 +332,14 @@ def startup():
                                 )
                             )
                         )
-
             session.commit()
 
-        # Import handbook if no policy exists
+        # Preserve uploaded handbook records. Import TXT only if no policy exists.
         if session.query(Policy).count() == 0:
             handbook = (
                 BASE / "handbook" /
                 "HCL_Capital_Employee_Handbook.txt"
             )
-
             if handbook.exists():
                 session.add(
                     Policy(
@@ -384,8 +353,12 @@ def startup():
 
         logger.info("Employee Handbook API started.")
         logger.info("AI provider configured: %s", LLM_PROVIDER)
-        logger.info("AI model configured: %s", OPENAI_MODEL if LLM_PROVIDER == "openai" else OLLAMA_MODEL)
-
+        if LLM_PROVIDER == "gemini":
+            logger.info("AI model configured: %s", GEMINI_MODEL)
+        elif LLM_PROVIDER == "openai":
+            logger.info("AI model configured: %s", OPENAI_MODEL)
+        else:
+            logger.info("AI model configured: %s", OLLAMA_MODEL)
     finally:
         session.close()
 
@@ -403,11 +376,21 @@ def home():
 
 @app.get("/api/health")
 def health():
+    if LLM_PROVIDER == "gemini":
+        model = GEMINI_MODEL
+        key_configured = bool(GEMINI_API_KEY)
+    elif LLM_PROVIDER == "openai":
+        model = OPENAI_MODEL
+        key_configured = bool(OPENAI_API_KEY)
+    else:
+        model = OLLAMA_MODEL
+        key_configured = None
+
     return {
         "status": "ok",
         "llm_provider": LLM_PROVIDER,
-        "llm_model": OPENAI_MODEL if LLM_PROVIDER == "openai" else OLLAMA_MODEL,
-        "api_key_configured": bool(OPENAI_API_KEY) if LLM_PROVIDER == "openai" else None,
+        "llm_model": model,
+        "api_key_configured": key_configured,
         "database": "configured"
     }
 
@@ -422,7 +405,6 @@ def login(
     session: Session = Depends(db)
 ):
     email = form.username.strip().lower()
-
     user = session.query(User).filter(
         func.lower(User.email) == email
     ).first()
@@ -435,8 +417,7 @@ def login(
 
     try:
         password_valid = pwd.verify(
-            form.password,
-            user.password_hash
+            form.password, user.password_hash
         )
     except Exception:
         password_valid = False
@@ -481,8 +462,7 @@ def dashboard(
     session: Session = Depends(db)
 ):
     departments = session.query(
-        User.department,
-        func.count(User.id)
+        User.department, func.count(User.id)
     ).group_by(User.department).all()
 
     return {
@@ -521,7 +501,6 @@ def add_employee(
         raise HTTPException(400, "Invalid role")
 
     email = str(data.email).lower()
-
     if session.query(User).filter_by(email=email).first():
         raise HTTPException(409, "Email already exists")
 
@@ -532,13 +511,10 @@ def add_employee(
         role=data.role,
         department=data.department
     )
-
     session.add(employee)
     session.commit()
     session.refresh(employee)
-
     log(session, user, "employee_created", email)
-
     return employee
 
 
@@ -550,7 +526,6 @@ def update_employee(
     session: Session = Depends(db)
 ):
     employee = session.get(User, uid)
-
     if not employee:
         raise HTTPException(404, "Employee not found")
 
@@ -561,15 +536,12 @@ def update_employee(
     employee.email = str(data.email).lower()
     employee.role = data.role
     employee.department = data.department
-
     if data.password:
         employee.password_hash = pwd.hash(data.password)
 
     session.commit()
     session.refresh(employee)
-
     log(session, user, "employee_updated", employee.email)
-
     return employee
 
 
@@ -580,21 +552,17 @@ def delete_employee(
     session: Session = Depends(db)
 ):
     employee = session.get(User, uid)
-
     if not employee:
         raise HTTPException(404, "Employee not found")
-
     if employee.id == user.id:
         raise HTTPException(
-            400,
-            "You cannot delete your own account"
+            400, "You cannot delete your own account"
         )
 
+    # Soft delete: keep the employee record in the database.
     employee.is_active = False
     session.commit()
-
     log(session, user, "employee_deactivated", employee.email)
-
     return {"message": "Employee deactivated"}
 
 
@@ -612,7 +580,6 @@ def policies(
     ).all()
 
     result = []
-
     for policy in rows:
         acknowledged = session.query(
             Acknowledgement
@@ -629,7 +596,6 @@ def policies(
             "created_at": policy.created_at.isoformat(),
             "acknowledged": bool(acknowledged)
         })
-
     return result
 
 
@@ -640,11 +606,9 @@ def upload_policy(
     session: Session = Depends(db)
 ):
     filename = file.filename or ""
-
     if not filename.lower().endswith((".pdf", ".txt")):
         raise HTTPException(
-            400,
-            "Only PDF and TXT files are supported"
+            400, "Only PDF and TXT files are supported"
         )
 
     destination = BASE / "uploads"
@@ -652,10 +616,8 @@ def upload_policy(
 
     safe_name = (
         str(int(datetime.datetime.utcnow().timestamp()))
-        + "_"
-        + Path(filename).name
+        + "_" + Path(filename).name
     )
-
     path = destination / safe_name
 
     with path.open("wb") as output:
@@ -669,20 +631,16 @@ def upload_policy(
             )
         else:
             content = path.read_text(errors="ignore")
-
     except Exception:
         path.unlink(missing_ok=True)
         raise HTTPException(
-            400,
-            "Could not read uploaded document"
+            400, "Could not read uploaded document"
         )
 
     title = Path(filename).stem
-
     old_policy = session.query(Policy).filter_by(
         title=title
     ).order_by(Policy.version.desc()).first()
-
     version = old_policy.version + 1 if old_policy else 1
 
     policy = Policy(
@@ -692,11 +650,9 @@ def upload_policy(
         version=version,
         uploaded_by=user.id
     )
-
     session.add(policy)
     session.commit()
     session.refresh(policy)
-
     log(session, user, "policy_uploaded", safe_name)
 
     return {
@@ -713,7 +669,6 @@ def acknowledge(
     session: Session = Depends(db)
 ):
     policy = session.get(Policy, pid)
-
     if not policy:
         raise HTTPException(404, "Policy not found")
 
@@ -730,7 +685,6 @@ def acknowledge(
             )
         )
         session.commit()
-
         log(session, user, "policy_acknowledged", str(pid))
 
     return {"message": "Policy acknowledged"}
@@ -790,15 +744,12 @@ def normalize_words(text):
 
 def find_context(question, session):
     policies = session.query(Policy).all()
-
     question_words = normalize_words(question)
-
     expanded_terms = set(question_words)
 
     for word in question_words:
         expanded_terms.update(SEARCH_SYNONYMS.get(word, []))
 
-    # Add useful phrases for common employee questions
     question_lower = question.lower()
 
     if any(word in question_lower for word in [
@@ -818,10 +769,8 @@ def find_context(question, session):
         ])
 
     ranked = []
-
     for policy in policies:
         content = policy.content or ""
-
         if not content.strip():
             continue
 
@@ -832,24 +781,14 @@ def find_context(question, session):
 
         for chunk in chunks:
             chunk_words = set(normalize_words(chunk))
-
             score = sum(
                 1 for term in expanded_terms
                 if term in chunk_words
             )
-
             if score > 0:
-                ranked.append((
-                    score,
-                    policy.title,
-                    chunk
-                ))
+                ranked.append((score, policy.title, chunk))
 
-    ranked.sort(
-        key=lambda item: item[0],
-        reverse=True
-    )
-
+    ranked.sort(key=lambda item: item[0], reverse=True)
     return "\n\n".join(
         f"Source: {title}\n{chunk}"
         for _, title, chunk in ranked[:4]
@@ -857,7 +796,90 @@ def find_context(question, session):
 
 
 # ==================================================
-# OPENAI AI SERVICE
+# GEMINI AI SERVICE
+# ==================================================
+
+def ask_gemini(question, context):
+    if not GEMINI_API_KEY:
+        raise RuntimeError(
+            "GEMINI_API_KEY is missing in the server environment."
+        )
+
+    url = (
+        "https://generativelanguage.googleapis.com/"
+        f"v1beta/models/{GEMINI_MODEL}:generateContent"
+    )
+
+    system_instruction = (
+        "You are the HCL Capital Employee Handbook Assistant. "
+        "Answer employee questions using only the handbook context "
+        "supplied by the application. Do not invent policies or benefits. "
+        "If the context does not contain the answer, say that the handbook "
+        "does not specify it and recommend contacting HR. "
+        "Use clear, simple and professional language."
+    )
+
+    response = requests.post(
+        url,
+        headers={
+            "x-goog-api-key": GEMINI_API_KEY,
+            "Content-Type": "application/json"
+        },
+        json={
+            "systemInstruction": {
+                "parts": [{"text": system_instruction}]
+            },
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{
+                        "text": (
+                            f"HANDBOOK CONTEXT:\n{context}\n\n"
+                            f"EMPLOYEE QUESTION:\n{question}"
+                        )
+                    }]
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.2,
+                "maxOutputTokens": 1024
+            }
+        },
+        timeout=60
+    )
+
+    if not response.ok:
+        # Do not log the API key.
+        logger.error(
+            "Gemini HTTP error %s: %s",
+            response.status_code,
+            response.text[:1000]
+        )
+        raise RuntimeError(
+            f"Gemini returned HTTP {response.status_code}."
+        )
+
+    result = response.json()
+    candidates = result.get("candidates", [])
+    if not candidates:
+        raise RuntimeError(
+            "Gemini did not return any answer candidates."
+        )
+
+    parts = candidates[0].get("content", {}).get("parts", [])
+    answer = "\n".join(
+        part.get("text", "")
+        for part in parts
+        if part.get("text")
+    ).strip()
+
+    if not answer:
+        raise RuntimeError("Gemini returned an empty answer.")
+    return answer
+
+
+# ==================================================
+# OPTIONAL OPENAI AI SERVICE
 # ==================================================
 
 def ask_openai(question, context):
@@ -879,13 +901,8 @@ def ask_openai(question, context):
                     "role": "system",
                     "content": (
                         "You are the HCL Capital Employee Handbook Assistant. "
-                        "Answer employee questions using only the handbook "
-                        "context supplied by the application. "
-                        "Do not invent policies or benefits. "
-                        "If the context does not contain the answer, "
-                        "say that the handbook does not specify it and "
-                        "recommend contacting HR. "
-                        "Use clear, simple and professional language."
+                        "Answer only using the handbook context. Do not invent "
+                        "policies. If missing, recommend contacting HR."
                     )
                 },
                 {
@@ -902,7 +919,6 @@ def ask_openai(question, context):
     )
 
     if not response.ok:
-        # Log provider error without exposing the API key
         logger.error(
             "OpenAI HTTP error %s: %s",
             response.status_code,
@@ -913,22 +929,19 @@ def ask_openai(question, context):
         )
 
     result = response.json()
-
     answer = (
         result.get("choices", [{}])[0]
         .get("message", {})
         .get("content", "")
         .strip()
     )
-
     if not answer:
         raise RuntimeError("OpenAI returned an empty answer.")
-
     return answer
 
 
 # ==================================================
-# OLLAMA AI SERVICE
+# OPTIONAL OLLAMA AI SERVICE
 # ==================================================
 
 def ask_ollama(question, context):
@@ -947,14 +960,10 @@ def ask_ollama(question, context):
         },
         timeout=90
     )
-
     response.raise_for_status()
-
     answer = response.json().get("response", "").strip()
-
     if not answer:
         raise RuntimeError("Ollama returned an empty answer.")
-
     return answer
 
 
@@ -969,7 +978,6 @@ def chat(
     session: Session = Depends(db)
 ):
     question = data.question.strip()
-
     if not question:
         raise HTTPException(400, "Enter a question")
 
@@ -981,42 +989,33 @@ def chat(
             "available handbook documents. Please contact HR "
             "for clarification."
         )
-
         provider = "none"
-
     else:
         try:
-            if LLM_PROVIDER == "openai":
+            if LLM_PROVIDER == "gemini":
+                answer = ask_gemini(question, context)
+                provider = "gemini"
+            elif LLM_PROVIDER == "openai":
                 answer = ask_openai(question, context)
                 provider = "openai"
-
             elif LLM_PROVIDER == "ollama":
                 answer = ask_ollama(question, context)
                 provider = "ollama"
-
             else:
                 raise RuntimeError(
                     f"Unsupported LLM_PROVIDER: {LLM_PROVIDER}"
                 )
-
-        except Exception as error:
+        except Exception:
             logger.exception("AI assistant request failed")
-
             answer = (
                 "The AI service could not process your question. "
                 "Please contact the administrator. "
                 "The relevant handbook information is shown below:\n\n"
                 + context[:2500]
             )
-
             provider = "error"
 
-    log(
-        session,
-        user,
-        "assistant_question",
-        question[:250]
-    )
+    log(session, user, "assistant_question", question[:250])
 
     sources = list(dict.fromkeys(
         policy.title
