@@ -4,9 +4,10 @@ import csv
 import shutil
 import datetime
 import requests
+import logging
+import re
 
 from pathlib import Path
-from typing import Optional
 
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,9 +26,12 @@ from jose import jwt
 from pypdf import PdfReader
 
 
-# --------------------------------------------------
+# ==================================================
 # CONFIGURATION
-# --------------------------------------------------
+# ==================================================
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("employee_handbook")
 
 BASE = Path(__file__).resolve().parent.parent
 
@@ -36,7 +40,6 @@ DATABASE_URL = os.getenv(
     "sqlite:///./employee_handbook.db"
 )
 
-# Support Render PostgreSQL URLs
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace(
         "postgres://", "postgresql://", 1
@@ -77,18 +80,29 @@ ADMIN_PASSWORD = os.getenv(
     "Admin@123"
 )
 
+# AI configuration
+LLM_PROVIDER = os.getenv(
+    "LLM_PROVIDER", "openai"
+).strip().lower()
+
+OPENAI_API_KEY = os.getenv(
+    "OPENAI_API_KEY", ""
+).strip()
+
+OPENAI_MODEL = os.getenv(
+    "LLM_MODEL",
+    os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+).strip()
+
 OLLAMA_URL = os.getenv(
     "OLLAMA_URL",
-    "http://host.docker.internal:11434"
-)
+    "http://localhost:11434"
+).strip()
 
 OLLAMA_MODEL = os.getenv(
     "OLLAMA_MODEL",
     "llama3.2:3b"
-)
-
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+).strip()
 
 pwd = CryptContext(
     schemes=["bcrypt"],
@@ -100,9 +114,9 @@ oauth = OAuth2PasswordBearer(
 )
 
 
-# --------------------------------------------------
+# ==================================================
 # DATABASE MODELS
-# --------------------------------------------------
+# ==================================================
 
 class User(Base):
     __tablename__ = "users"
@@ -151,13 +165,13 @@ class AuditLog(Base):
 Base.metadata.create_all(bind=engine)
 
 
-# --------------------------------------------------
+# ==================================================
 # FASTAPI APPLICATION
-# --------------------------------------------------
+# ==================================================
 
 app = FastAPI(
     title="Enterprise AI Employee Handbook API",
-    version="2.1.0"
+    version="2.2.0"
 )
 
 allowed_origins = [
@@ -178,9 +192,9 @@ app.add_middleware(
 )
 
 
-# --------------------------------------------------
+# ==================================================
 # DATABASE HELPERS
-# --------------------------------------------------
+# ==================================================
 
 def db():
     session = SessionLocal()
@@ -201,9 +215,9 @@ def log(session, user, action, details=""):
     session.commit()
 
 
-# --------------------------------------------------
+# ==================================================
 # AUTHENTICATION
-# --------------------------------------------------
+# ==================================================
 
 def token_for(user):
     payload = {
@@ -259,9 +273,9 @@ def roles(*allowed_roles):
     return check
 
 
-# --------------------------------------------------
+# ==================================================
 # REQUEST SCHEMAS
-# --------------------------------------------------
+# ==================================================
 
 class UserIn(BaseModel):
     name: str
@@ -284,9 +298,9 @@ class ChatIn(BaseModel):
     question: str
 
 
-# --------------------------------------------------
-# CREATE OR UPDATE DEFAULT ADMIN
-# --------------------------------------------------
+# ==================================================
+# STARTUP
+# ==================================================
 
 @app.on_event("startup")
 def startup():
@@ -298,14 +312,12 @@ def startup():
         ).first()
 
         if admin:
-            # Ensure the configured admin can log in
             admin.name = "System Admin"
             admin.email = ADMIN_EMAIL
             admin.password_hash = pwd.hash(ADMIN_PASSWORD)
             admin.role = "admin"
             admin.department = "IT"
             admin.is_active = True
-
         else:
             admin = User(
                 name="System Admin",
@@ -319,7 +331,7 @@ def startup():
 
         session.commit()
 
-        # Import employee accounts if the CSV exists
+        # Import employees without creating duplicates
         csv_path = BASE / "data" / "employees.csv"
 
         if csv_path.exists():
@@ -336,22 +348,23 @@ def startup():
                     if email and not session.query(User).filter_by(
                         email=email
                     ).first():
-                        employee = User(
-                            name=name,
-                            email=email,
-                            password_hash=pwd.hash("Welcome@123"),
-                            role="employee",
-                            department=(
-                                row.get("department")
-                                or row.get("Department")
-                                or "General"
+                        session.add(
+                            User(
+                                name=name,
+                                email=email,
+                                password_hash=pwd.hash("Welcome@123"),
+                                role="employee",
+                                department=(
+                                    row.get("department")
+                                    or row.get("Department")
+                                    or "General"
+                                )
                             )
                         )
-                        session.add(employee)
 
             session.commit()
 
-        # Import handbook if no policies exist
+        # Import handbook if no policy exists
         if session.query(Policy).count() == 0:
             handbook = (
                 BASE / "handbook" /
@@ -369,16 +382,17 @@ def startup():
                 )
                 session.commit()
 
-        print("Employee Handbook API started.")
-        print("Admin account configured:", ADMIN_EMAIL)
+        logger.info("Employee Handbook API started.")
+        logger.info("AI provider configured: %s", LLM_PROVIDER)
+        logger.info("AI model configured: %s", OPENAI_MODEL if LLM_PROVIDER == "openai" else OLLAMA_MODEL)
 
     finally:
         session.close()
 
 
-# --------------------------------------------------
+# ==================================================
 # HEALTH CHECK
-# --------------------------------------------------
+# ==================================================
 
 @app.get("/")
 def home():
@@ -391,15 +405,16 @@ def home():
 def health():
     return {
         "status": "ok",
-        "llm_provider": "openai" if OPENAI_API_KEY else "ollama",
-        "llm_model": OPENAI_MODEL if OPENAI_API_KEY else OLLAMA_MODEL,
+        "llm_provider": LLM_PROVIDER,
+        "llm_model": OPENAI_MODEL if LLM_PROVIDER == "openai" else OLLAMA_MODEL,
+        "api_key_configured": bool(OPENAI_API_KEY) if LLM_PROVIDER == "openai" else None,
         "database": "configured"
     }
 
 
-# --------------------------------------------------
+# ==================================================
 # LOGIN
-# --------------------------------------------------
+# ==================================================
 
 @app.post("/api/auth/login")
 def login(
@@ -456,9 +471,9 @@ def me(user: User = Depends(current_user)):
     }
 
 
-# --------------------------------------------------
+# ==================================================
 # DASHBOARD
-# --------------------------------------------------
+# ==================================================
 
 @app.get("/api/dashboard")
 def dashboard(
@@ -484,9 +499,9 @@ def dashboard(
     }
 
 
-# --------------------------------------------------
+# ==================================================
 # EMPLOYEE MANAGEMENT
-# --------------------------------------------------
+# ==================================================
 
 @app.get("/api/employees", response_model=list[UserOut])
 def employees(
@@ -583,9 +598,9 @@ def delete_employee(
     return {"message": "Employee deactivated"}
 
 
-# --------------------------------------------------
+# ==================================================
 # HANDBOOK POLICIES
-# --------------------------------------------------
+# ==================================================
 
 @app.get("/api/policies")
 def policies(
@@ -655,11 +670,11 @@ def upload_policy(
         else:
             content = path.read_text(errors="ignore")
 
-    except Exception as error:
+    except Exception:
         path.unlink(missing_ok=True)
         raise HTTPException(
             400,
-            f"Could not read document: {error}"
+            "Could not read uploaded document"
         )
 
     title = Path(filename).stem
@@ -716,19 +731,14 @@ def acknowledge(
         )
         session.commit()
 
-        log(
-            session,
-            user,
-            "policy_acknowledged",
-            str(pid)
-        )
+        log(session, user, "policy_acknowledged", str(pid))
 
     return {"message": "Policy acknowledged"}
 
 
-# --------------------------------------------------
+# ==================================================
 # AUDIT LOGS
-# --------------------------------------------------
+# ==================================================
 
 @app.get("/api/audit-logs")
 def audit(
@@ -751,36 +761,84 @@ def audit(
     ]
 
 
-# --------------------------------------------------
+# ==================================================
 # HANDBOOK SEARCH
-# --------------------------------------------------
+# ==================================================
+
+SEARCH_SYNONYMS = {
+    "absence": ["leave", "sick", "emergency", "attendance", "absent"],
+    "absent": ["absence", "leave", "attendance"],
+    "report": ["communicate", "inform", "notify", "apply"],
+    "reporting": ["communicate", "inform", "notify", "apply"],
+    "hours": ["working", "schedule", "timing", "shift"],
+    "timings": ["hours", "working", "schedule"],
+    "holiday": ["leave", "time", "off"],
+    "vacation": ["leave", "time", "off"],
+    "sick": ["illness", "medical", "emergency", "leave"],
+    "ill": ["sick", "medical", "leave"],
+    "manager": ["reporting", "supervisor", "team"],
+    "workhome": ["hybrid", "remote", "work"],
+    "remote": ["hybrid", "work", "home"],
+    "salary": ["payroll", "payslip", "payment"],
+    "pay": ["salary", "payroll", "deductions"],
+}
+
+
+def normalize_words(text):
+    return re.findall(r"[a-z0-9]+", text.lower())
+
 
 def find_context(question, session):
     policies = session.query(Policy).all()
 
-    terms = [
-        word.lower()
-        for word in question.split()
-        if len(word) > 2
-    ]
+    question_words = normalize_words(question)
+
+    expanded_terms = set(question_words)
+
+    for word in question_words:
+        expanded_terms.update(SEARCH_SYNONYMS.get(word, []))
+
+    # Add useful phrases for common employee questions
+    question_lower = question.lower()
+
+    if any(word in question_lower for word in [
+        "absence", "absent", "sick", "not coming", "not attend"
+    ]):
+        expanded_terms.update([
+            "leave", "emergency", "reporting", "manager",
+            "attendance", "communicated"
+        ])
+
+    if any(word in question_lower for word in [
+        "working hours", "office timing", "work time", "schedule"
+    ]):
+        expanded_terms.update([
+            "working", "hours", "monday", "friday",
+            "flexible", "shift"
+        ])
 
     ranked = []
 
     for policy in policies:
         content = policy.content or ""
 
+        if not content.strip():
+            continue
+
         chunks = [
-            content[index:index + 1100]
-            for index in range(0, len(content), 850)
+            content[index:index + 1200]
+            for index in range(0, len(content), 900)
         ]
 
         for chunk in chunks:
+            chunk_words = set(normalize_words(chunk))
+
             score = sum(
-                chunk.lower().count(term)
-                for term in terms
+                1 for term in expanded_terms
+                if term in chunk_words
             )
 
-            if score:
+            if score > 0:
                 ranked.append((
                     score,
                     policy.title,
@@ -788,8 +846,8 @@ def find_context(question, session):
                 ))
 
     ranked.sort(
-        reverse=True,
-        key=lambda item: item[0]
+        key=lambda item: item[0],
+        reverse=True
     )
 
     return "\n\n".join(
@@ -798,9 +856,111 @@ def find_context(question, session):
     )
 
 
-# --------------------------------------------------
+# ==================================================
+# OPENAI AI SERVICE
+# ==================================================
+
+def ask_openai(question, context):
+    if not OPENAI_API_KEY:
+        raise RuntimeError(
+            "OPENAI_API_KEY is missing in the server environment."
+        )
+
+    response = requests.post(
+        "https://api.openai.com/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {OPENAI_API_KEY}",
+            "Content-Type": "application/json"
+        },
+        json={
+            "model": OPENAI_MODEL,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are the HCL Capital Employee Handbook Assistant. "
+                        "Answer employee questions using only the handbook "
+                        "context supplied by the application. "
+                        "Do not invent policies or benefits. "
+                        "If the context does not contain the answer, "
+                        "say that the handbook does not specify it and "
+                        "recommend contacting HR. "
+                        "Use clear, simple and professional language."
+                    )
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"HANDBOOK CONTEXT:\n{context}\n\n"
+                        f"EMPLOYEE QUESTION:\n{question}"
+                    )
+                }
+            ],
+            "temperature": 0.2
+        },
+        timeout=45
+    )
+
+    if not response.ok:
+        # Log provider error without exposing the API key
+        logger.error(
+            "OpenAI HTTP error %s: %s",
+            response.status_code,
+            response.text[:1000]
+        )
+        raise RuntimeError(
+            f"OpenAI returned HTTP {response.status_code}."
+        )
+
+    result = response.json()
+
+    answer = (
+        result.get("choices", [{}])[0]
+        .get("message", {})
+        .get("content", "")
+        .strip()
+    )
+
+    if not answer:
+        raise RuntimeError("OpenAI returned an empty answer.")
+
+    return answer
+
+
+# ==================================================
+# OLLAMA AI SERVICE
+# ==================================================
+
+def ask_ollama(question, context):
+    response = requests.post(
+        f"{OLLAMA_URL}/api/generate",
+        json={
+            "model": OLLAMA_MODEL,
+            "prompt": (
+                "You are an employee handbook assistant. "
+                "Answer only using the supplied handbook context. "
+                "Do not invent company policies.\n\n"
+                f"HANDBOOK CONTEXT:\n{context}\n\n"
+                f"QUESTION:\n{question}"
+            ),
+            "stream": False
+        },
+        timeout=90
+    )
+
+    response.raise_for_status()
+
+    answer = response.json().get("response", "").strip()
+
+    if not answer:
+        raise RuntimeError("Ollama returned an empty answer.")
+
+    return answer
+
+
+# ==================================================
 # AI HANDBOOK ASSISTANT
-# --------------------------------------------------
+# ==================================================
 
 @app.post("/api/assistant/chat")
 def chat(
@@ -808,104 +968,60 @@ def chat(
     user: User = Depends(current_user),
     session: Session = Depends(db)
 ):
-    if not data.question.strip():
+    question = data.question.strip()
+
+    if not question:
         raise HTTPException(400, "Enter a question")
 
-    context = find_context(data.question, session)
+    context = find_context(question, session)
 
-    system = (
-        "You are an employee handbook assistant. "
-        "Answer only from the provided handbook context. "
-        "If the answer is not present, clearly say you could not "
-        "find it and suggest contacting HR. "
-        "Do not invent company policies. "
-        "Cite the source title when possible."
-    )
-
-    prompt = (
-        f"{system}\n\n"
-        f"HANDBOOK CONTEXT:\n"
-        f"{context or 'No matching handbook passage found.'}\n\n"
-        f"EMPLOYEE QUESTION: {data.question}"
-    )
-
-    answer = None
-    provider = "none"
-
-    try:
-        if OPENAI_API_KEY:
-            response = requests.post(
-                "https://api.openai.com/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {OPENAI_API_KEY}"
-                },
-                json={
-                    "model": OPENAI_MODEL,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": system
-                        },
-                        {
-                            "role": "user",
-                            "content": (
-                                f"Context:\n{context}\n\n"
-                                f"Question: {data.question}"
-                            )
-                        }
-                    ],
-                    "temperature": 0.2
-                },
-                timeout=45
-            )
-
-            response.raise_for_status()
-
-            answer = response.json()["choices"][0]["message"]["content"]
-            provider = "openai"
-
-        else:
-            response = requests.post(
-                f"{OLLAMA_URL}/api/generate",
-                json={
-                    "model": OLLAMA_MODEL,
-                    "prompt": prompt,
-                    "stream": False
-                },
-                timeout=90
-            )
-
-            response.raise_for_status()
-
-            answer = response.json().get(
-                "response",
-                ""
-            ).strip()
-
-            provider = "ollama"
-
-    except Exception:
+    if not context:
         answer = (
-            "I could not connect to the configured AI service. "
-            "Please contact the administrator.\n\n"
-            + (
-                "Relevant handbook text:\n" + context[:1800]
-                if context
-                else "No matching handbook passage was found."
-            )
+            "I could not find a matching answer in the currently "
+            "available handbook documents. Please contact HR "
+            "for clarification."
         )
+
+        provider = "none"
+
+    else:
+        try:
+            if LLM_PROVIDER == "openai":
+                answer = ask_openai(question, context)
+                provider = "openai"
+
+            elif LLM_PROVIDER == "ollama":
+                answer = ask_ollama(question, context)
+                provider = "ollama"
+
+            else:
+                raise RuntimeError(
+                    f"Unsupported LLM_PROVIDER: {LLM_PROVIDER}"
+                )
+
+        except Exception as error:
+            logger.exception("AI assistant request failed")
+
+            answer = (
+                "The AI service could not process your question. "
+                "Please contact the administrator. "
+                "The relevant handbook information is shown below:\n\n"
+                + context[:2500]
+            )
+
+            provider = "error"
 
     log(
         session,
         user,
         "assistant_question",
-        data.question[:250]
+        question[:250]
     )
 
     sources = list(dict.fromkeys(
         policy.title
         for policy in session.query(Policy).all()
-        if policy.title.lower() in (context or "").lower()
+        if policy.title.lower() in context.lower()
     ))
 
     return {
